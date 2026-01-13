@@ -2,20 +2,11 @@
 @file main.py
 @brief Cloud Run Job for importing PMC articles to Discovery Engine using wildcards
 
-@details Each task imports ONE batch of wildcard patterns (2 prefixes ~80K files each).
-  - Total: 38 tasks (15 for PMC10-12, 23 for rest)
-  - Each batch is under 100K files (DE limit)
+@details Each task imports ONE prefix batch (safely under 100K files).
+  - Each large prefix (PMC116-127) is its own batch
+  - Smaller prefixes can be paired
   - Uses INCREMENTAL mode (safe to re-run)
-  - Polls until complete, exits 1 on failure (triggers retry)
-
-Deploy:
-  gcloud run jobs deploy pmc-import-job \
-    --source=. --region=us-central1 --project=wz-capricorn-adk \
-    --memory=1Gi --cpu=1 --task-timeout=3600 --max-retries=5 \
-    --tasks=38 --parallelism=1
-
-Execute:
-  gcloud run jobs execute pmc-import-job --region=us-central1 --project=wz-capricorn-adk
+  - Staggered startup to avoid rate limits
 
 @author williszhang@
 @date 2026-01-12
@@ -42,51 +33,68 @@ BUCKET_NAME = os.getenv("BUCKET_NAME", f"{PROJECT_ID}-pmc-articles")
 TASK_INDEX = int(os.environ.get("CLOUD_RUN_TASK_INDEX", 0))
 TASK_COUNT = int(os.environ.get("CLOUD_RUN_TASK_COUNT", 1))
 
-# Batches: each is (prefix1, prefix2) to keep under 100K files per request
-# 6-char prefixes for PMC10*, PMC11*, PMC12* (max 57K each) - paired = ~80K
+# BATCHES: Each tuple contains prefixes that sum to <100K files
+# Based on actual counts from BQ:
+# - PMC100-115: 18K-24K each (can pair 2)
+# - PMC116-124: 46K-57K each (ALONE!)
+# - PMC125-129: small (combine)
+# - PMC13-99: 15K-24K each (can group 4)
+# - PMC2: 44K alone
 BATCHES = [
-    # Task 0-14: PMC10x, PMC11x, PMC12x (6-char, 2 per batch)
-    ("PMC100", "PMC101"),  # 0
-    ("PMC102", "PMC103"),  # 1
-    ("PMC104", "PMC105"),  # 2
-    ("PMC106", "PMC107"),  # 3
-    ("PMC108", "PMC109"),  # 4
-    ("PMC110", "PMC111"),  # 5
-    ("PMC112", "PMC113"),  # 6
-    ("PMC114", "PMC115"),  # 7
-    ("PMC116", "PMC117"),  # 8
-    ("PMC118", "PMC119"),  # 9
-    ("PMC120", "PMC121"),  # 10
-    ("PMC122", "PMC123"),  # 11
-    ("PMC124", "PMC125"),  # 12
-    ("PMC126", "PMC127"),  # 13
-    ("PMC128", "PMC129"),  # 14
+    # PMC100-115: pairs of 2 (~40-48K each)
+    ("PMC100", "PMC101"),  # 0: 22K+21K = 43K
+    ("PMC102", "PMC103"),  # 1: 21K+23K = 44K
+    ("PMC104", "PMC105"),  # 2: 22K+21K = 43K
+    ("PMC106", "PMC107"),  # 3: 24K+24K = 48K
+    ("PMC108", "PMC109"),  # 4: 23K+22K = 45K
+    ("PMC110", "PMC111"),  # 5: 22K+21K = 43K
+    ("PMC112", "PMC113"),  # 6: 24K+20K = 44K
+    ("PMC114", "PMC115"),  # 7: 19K+20K = 39K
     
-    # Task 15-37: Other PMC* (5-char, 4 per batch ~80K)
-    ("PMC13", "PMC14", "PMC15", "PMC16"),  # 15
-    ("PMC17", "PMC18", "PMC19", "PMC20"),  # 16
-    ("PMC21", "PMC22", "PMC23", "PMC24"),  # 17
-    ("PMC25", "PMC26", "PMC27", "PMC28"),  # 18
-    ("PMC29", "PMC30", "PMC31", "PMC32"),  # 19
-    ("PMC33", "PMC34", "PMC35", "PMC36"),  # 20
-    ("PMC37", "PMC38", "PMC39", "PMC40"),  # 21
-    ("PMC41", "PMC42", "PMC43", "PMC44"),  # 22
-    ("PMC45", "PMC46", "PMC47", "PMC48"),  # 23
-    ("PMC49", "PMC50", "PMC51", "PMC52"),  # 24
-    ("PMC53", "PMC54", "PMC55", "PMC56"),  # 25
-    ("PMC57", "PMC58", "PMC59", "PMC60"),  # 26
-    ("PMC61", "PMC62", "PMC63", "PMC64"),  # 27
-    ("PMC65", "PMC66", "PMC67", "PMC68"),  # 28
-    ("PMC69", "PMC70", "PMC71", "PMC72"),  # 29
-    ("PMC73", "PMC74", "PMC75", "PMC76"),  # 30
-    ("PMC77", "PMC78", "PMC79", "PMC80"),  # 31
-    ("PMC81", "PMC82", "PMC83", "PMC84"),  # 32
-    ("PMC85", "PMC86", "PMC87", "PMC88"),  # 33
-    ("PMC89", "PMC90", "PMC91", "PMC92"),  # 34
-    ("PMC93", "PMC94", "PMC95", "PMC96"),  # 35
-    ("PMC97", "PMC98", "PMC99"),           # 36
-    ("PMC2",),                              # 37 - PMC2* alone (44K)
+    # PMC116-124: EACH ALONE (46K-57K each)
+    ("PMC116",),  # 8: 46K
+    ("PMC117",),  # 9: 55K
+    ("PMC118",),  # 10: 51K
+    ("PMC119",),  # 11: 53K
+    ("PMC120",),  # 12: 51K
+    ("PMC121",),  # 13: 57K
+    ("PMC122",),  # 14: 50K
+    ("PMC123",),  # 15: 54K
+    ("PMC124",),  # 16: 56K
+    
+    # PMC125-129: combine (33K+27K+29K+0.2K = 89K)
+    ("PMC125", "PMC126", "PMC127", "PMC128", "PMC129"),  # 17: 89K
+    
+    # PMC13-79: groups of 4 (~60-80K each)
+    ("PMC13", "PMC14", "PMC15", "PMC16"),  # 18
+    ("PMC17", "PMC18", "PMC19", "PMC20"),  # 19
+    ("PMC21", "PMC22", "PMC23", "PMC24"),  # 20
+    ("PMC25", "PMC26", "PMC27", "PMC28"),  # 21
+    ("PMC29", "PMC30", "PMC31", "PMC32"),  # 22
+    ("PMC33", "PMC34", "PMC35", "PMC36"),  # 23
+    ("PMC37", "PMC38", "PMC39", "PMC40"),  # 24
+    ("PMC41", "PMC42", "PMC43", "PMC44"),  # 25
+    ("PMC45", "PMC46", "PMC47", "PMC48"),  # 26
+    ("PMC49", "PMC50", "PMC51", "PMC52"),  # 27
+    ("PMC53", "PMC54", "PMC55", "PMC56"),  # 28
+    ("PMC57", "PMC58", "PMC59", "PMC60"),  # 29
+    ("PMC61", "PMC62", "PMC63", "PMC64"),  # 30
+    ("PMC65", "PMC66", "PMC67", "PMC68"),  # 31
+    ("PMC69", "PMC70", "PMC71", "PMC72"),  # 32
+    ("PMC73", "PMC74", "PMC75", "PMC76"),  # 33
+    ("PMC77", "PMC78", "PMC79"),           # 34: 3 prefixes
+    
+    # PMC80-99: groups of 4 (~75-90K each)
+    ("PMC80", "PMC81", "PMC82", "PMC83"),  # 35: 76K
+    ("PMC84", "PMC85", "PMC86", "PMC87"),  # 36: 83K
+    ("PMC88", "PMC89", "PMC90", "PMC91"),  # 37: 85K
+    ("PMC92", "PMC93", "PMC94", "PMC95"),  # 38: 89K
+    ("PMC96", "PMC97", "PMC98", "PMC99"),  # 39: 92K
+    
+    # PMC2: alone
+    ("PMC2",),  # 40: 44K
 ]
+# Total: 41 batches
 
 
 def log(msg: str, level: str = "INFO"):
@@ -203,6 +211,7 @@ def check_batch_completed(bq_client: bigquery.Client, batch_id: int) -> bool:
 def record_batch_status(bq_client: bigquery.Client, batch_id: int, status: str, 
                         success_count: int = 0, error: str = None):
     """Record batch completion status to BQ for tracking."""
+    error_escaped = error.replace("'", "''")[:500] if error else None
     query = f"""
     MERGE `{PROJECT_ID}.pmc_articles.import_batch_status` t
     USING (SELECT {batch_id} as batch_id) s
@@ -210,10 +219,10 @@ def record_batch_status(bq_client: bigquery.Client, batch_id: int, status: str,
     WHEN MATCHED THEN UPDATE SET 
         status = '{status}',
         success_count = {success_count},
-        error = {f"'{error[:500]}'" if error else 'NULL'},
+        error = {f"'{error_escaped}'" if error_escaped else 'NULL'},
         updated_at = CURRENT_TIMESTAMP()
     WHEN NOT MATCHED THEN INSERT (batch_id, status, success_count, error, updated_at)
-        VALUES ({batch_id}, '{status}', {success_count}, {f"'{error[:500]}'" if error else 'NULL'}, CURRENT_TIMESTAMP())
+        VALUES ({batch_id}, '{status}', {success_count}, {f"'{error_escaped}'" if error_escaped else 'NULL'}, CURRENT_TIMESTAMP())
     """
     try:
         bq_client.query(query).result()
@@ -233,6 +242,11 @@ def main():
     if check_batch_completed(bq_client, TASK_INDEX):
         log(f"Task {TASK_INDEX} already completed. Skipping.")
         return
+    
+    # STAGGER STARTUP: Wait 7 seconds per task index to avoid rate limits
+    stagger_delay = TASK_INDEX * 7
+    log(f"Task {TASK_INDEX} waiting {stagger_delay}s before starting (stagger delay)...")
+    time.sleep(stagger_delay)
     
     log(f"Starting task {TASK_INDEX}/{len(BATCHES)}: {batch}")
     
