@@ -24,10 +24,11 @@ from google.auth.transport.requests import Request
 from google.cloud import bigquery
 
 # Configuration
-PROJECT_ID = os.getenv("PROJECT_ID", "wz-capricorn-adk")
+PROJECT_ID = os.getenv("PROJECT_ID", "gps-gemini-for-government-1582")
 LOCATION = os.getenv("DE_LOCATION", "us")
 DATA_STORE_ID = os.getenv("DATA_STORE_ID", "pmc-articles")
-BUCKET_NAME = os.getenv("BUCKET_NAME", f"{PROJECT_ID}-pmc-articles")
+# Use existing bucket with pre-exported documents
+BUCKET_NAME = os.getenv("BUCKET_NAME", "gps-gemini-for-government-1582-pmc-articles")
 
 # Cloud Run Job task info
 TASK_INDEX = int(os.environ.get("CLOUD_RUN_TASK_INDEX", 0))
@@ -194,18 +195,25 @@ def poll_operation(operation_id: str, access_token: str, timeout_seconds: int = 
     return {"done": False, "success": False, "error": "Timeout"}
 
 
-def check_batch_completed(bq_client: bigquery.Client, batch_id: int) -> bool:
-    """Check if batch already completed successfully."""
+def check_batch_status(bq_client: bigquery.Client, batch_id: int) -> Dict:
+    """
+    Check if batch already completed or is in progress.
+    Returns: {"status": "SUCCESS|SUBMITTED|FAILED|NONE", "operation_id": "..."}
+    """
     query = f"""
-    SELECT COUNT(*) as cnt
+    SELECT status, COALESCE(error, '') as operation_id
     FROM `{PROJECT_ID}.pmc_articles.import_batch_status`
-    WHERE batch_id = {batch_id} AND status = 'SUCCESS'
+    WHERE batch_id = {batch_id}
+    ORDER BY updated_at DESC
+    LIMIT 1
     """
     try:
         result = list(bq_client.query(query).result())
-        return result[0].cnt > 0
+        if result:
+            return {"status": result[0].status, "operation_id": result[0].operation_id}
+        return {"status": "NONE", "operation_id": ""}
     except Exception:
-        return False  # Table may not exist yet
+        return {"status": "NONE", "operation_id": ""}  # Table may not exist yet
 
 
 def record_batch_status(bq_client: bigquery.Client, batch_id: int, status: str, 
@@ -238,30 +246,44 @@ def main():
     batch = BATCHES[TASK_INDEX]
     bq_client = bigquery.Client(project=PROJECT_ID)
     
-    # Check if already completed - skip if so (idempotent)
-    if check_batch_completed(bq_client, TASK_INDEX):
-        log(f"Task {TASK_INDEX} already completed. Skipping.")
+    # Check batch status for true idempotency
+    batch_status = check_batch_status(bq_client, TASK_INDEX)
+    
+    if batch_status["status"] == "SUCCESS":
+        log(f"Task {TASK_INDEX} already completed successfully. Skipping.")
         return
     
-    # STAGGER STARTUP: Wait 7 seconds per task index to avoid rate limits
-    stagger_delay = TASK_INDEX * 7
-    log(f"Task {TASK_INDEX} waiting {stagger_delay}s before starting (stagger delay)...")
-    time.sleep(stagger_delay)
-    
-    log(f"Starting task {TASK_INDEX}/{len(BATCHES)}: {batch}")
-    
     access_token = get_access_token()
+    operation_id = None
     
-    # Submit batch
-    result = import_batch(batch, access_token)
-    
-    if not result["success"]:
-        record_batch_status(bq_client, TASK_INDEX, "FAILED", error=result.get("error", ""))
-        log(f"Task {TASK_INDEX} FAILED to submit: {result.get('error')}", "ERROR")
-        sys.exit(1)
+    if batch_status["status"] == "SUBMITTED" and batch_status["operation_id"]:
+        # Resume polling existing operation instead of submitting again
+        operation_id = batch_status["operation_id"]
+        log(f"Task {TASK_INDEX} resuming poll for existing operation: {operation_id.split('/')[-1]}")
+    else:
+        # New submission - apply stagger delay
+        stagger_delay = TASK_INDEX * 7
+        log(f"Task {TASK_INDEX} waiting {stagger_delay}s before starting (stagger delay)...")
+        time.sleep(stagger_delay)
+        
+        log(f"Starting task {TASK_INDEX}/{len(BATCHES)}: {batch}")
+        
+        # Submit batch to Discovery Engine
+        result = import_batch(batch, access_token)
+        
+        if not result["success"]:
+            record_batch_status(bq_client, TASK_INDEX, "FAILED", error=result.get("error", ""))
+            log(f"Task {TASK_INDEX} FAILED to submit: {result.get('error')}", "ERROR")
+            sys.exit(1)
+        
+        operation_id = result["operation_id"]
+        
+        # Record SUBMITTED status with operation_id BEFORE polling
+        # This enables resume-on-retry if polling times out
+        record_batch_status(bq_client, TASK_INDEX, "SUBMITTED", error=operation_id)
+        log(f"Recorded SUBMITTED status with operation_id for resume capability")
     
     # Poll for completion
-    operation_id = result["operation_id"]
     poll_result = poll_operation(operation_id, access_token)
     
     if poll_result.get("success"):

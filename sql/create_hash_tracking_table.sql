@@ -12,19 +12,26 @@
 --   - last_synced: Timestamp when this article was last synced to Discovery Engine
 --   - source_last_updated: The last_updated value from the source (for reference)
 --
+-- IMPORTANT: Update PROJECT_ID below before running!
+--
 -- @author williszhang@
 -- @date 2026-01-12
 -- =============================================================================
 
+-- ============================================================================
+-- CONFIGURATION: Update this for your project
+-- ============================================================================
+-- Project ID: gps-gemini-for-government-1582
+
 -- Create the dataset if it doesn't exist
-CREATE SCHEMA IF NOT EXISTS `wz-capricorn-adk.pmc_articles`
+CREATE SCHEMA IF NOT EXISTS `gps-gemini-for-government-1582.pmc_articles`
 OPTIONS (
   location = 'US',
   description = 'PMC Articles sync tracking and staging tables'
 );
 
 -- Create the hash tracking table
-CREATE TABLE IF NOT EXISTS `wz-capricorn-adk.pmc_articles.article_hashes` (
+CREATE TABLE IF NOT EXISTS `gps-gemini-for-government-1582.pmc_articles.article_hashes` (
   pmc_id STRING NOT NULL,
   content_hash STRING NOT NULL,
   last_synced TIMESTAMP NOT NULL,
@@ -42,24 +49,24 @@ OPTIONS (
 );
 
 -- View for pending imports (not yet imported to Discovery Engine)
-CREATE OR REPLACE VIEW `wz-capricorn-adk.pmc_articles.pending_de_imports` AS
+CREATE OR REPLACE VIEW `gps-gemini-for-government-1582.pmc_articles.pending_de_imports` AS
 SELECT 
   pmc_id,
   content_hash,
   title,
   last_synced
-FROM `wz-capricorn-adk.pmc_articles.article_hashes`
+FROM `gps-gemini-for-government-1582.pmc_articles.article_hashes`
 WHERE de_import_status IS NULL OR de_import_status = 'FAILED';
 
 -- View for import summary by batch
-CREATE OR REPLACE VIEW `wz-capricorn-adk.pmc_articles.de_import_summary` AS
+CREATE OR REPLACE VIEW `gps-gemini-for-government-1582.pmc_articles.de_import_summary` AS
 SELECT 
   de_import_batch,
   de_import_status,
   COUNT(*) as article_count,
   MIN(de_import_timestamp) as started_at,
   MAX(de_import_timestamp) as ended_at
-FROM `wz-capricorn-adk.pmc_articles.article_hashes`
+FROM `gps-gemini-for-government-1582.pmc_articles.article_hashes`
 WHERE de_import_batch IS NOT NULL
 GROUP BY de_import_batch, de_import_status
 ORDER BY de_import_batch, de_import_status;
@@ -67,7 +74,7 @@ ORDER BY de_import_batch, de_import_status;
 -- Create a view that deduplicates the public dataset
 -- Takes the record with the most recent last_updated per pmc_id
 -- If last_updated is NULL for all records, takes the first one
-CREATE OR REPLACE VIEW `wz-capricorn-adk.pmc_articles.articles_deduped` AS
+CREATE OR REPLACE VIEW `gps-gemini-for-government-1582.pmc_articles.articles_deduped` AS
 WITH ranked_articles AS (
   SELECT 
     *,
@@ -96,7 +103,7 @@ FROM ranked_articles
 WHERE rn = 1;
 
 -- Create a view that computes current content hashes
-CREATE OR REPLACE VIEW `wz-capricorn-adk.pmc_articles.current_hashes` AS
+CREATE OR REPLACE VIEW `gps-gemini-for-government-1582.pmc_articles.current_hashes` AS
 SELECT 
   pmc_id,
   -- Hash the title + article_text to detect content changes
@@ -108,10 +115,10 @@ SELECT
   ))) as content_hash,
   title,
   last_updated
-FROM `wz-capricorn-adk.pmc_articles.articles_deduped`;
+FROM `gps-gemini-for-government-1582.pmc_articles.articles_deduped`;
 
 -- Create a view that identifies changed/new articles
-CREATE OR REPLACE VIEW `wz-capricorn-adk.pmc_articles.changed_articles` AS
+CREATE OR REPLACE VIEW `gps-gemini-for-government-1582.pmc_articles.changed_articles` AS
 SELECT 
   c.pmc_id,
   c.content_hash,
@@ -121,8 +128,20 @@ SELECT
     WHEN h.pmc_id IS NULL THEN 'NEW'
     ELSE 'UPDATED'
   END as change_type
-FROM `wz-capricorn-adk.pmc_articles.current_hashes` c
-LEFT JOIN `wz-capricorn-adk.pmc_articles.article_hashes` h 
+FROM `gps-gemini-for-government-1582.pmc_articles.current_hashes` c
+LEFT JOIN `gps-gemini-for-government-1582.pmc_articles.article_hashes` h 
   ON c.pmc_id = h.pmc_id
 WHERE h.pmc_id IS NULL              -- New article (not in tracking table)
    OR h.content_hash != c.content_hash;  -- Changed article (hash differs)
+
+-- Create the batch tracking table for import job
+CREATE TABLE IF NOT EXISTS `gps-gemini-for-government-1582.pmc_articles.import_batch_status` (
+  batch_id INT64,
+  status STRING,        -- 'SUCCESS' or 'FAILED'
+  success_count INT64,  -- Documents imported
+  error STRING,         -- Error message if failed
+  updated_at TIMESTAMP
+)
+OPTIONS (
+  description = 'Tracks which import batches (0-40) have succeeded'
+);

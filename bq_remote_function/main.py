@@ -7,18 +7,29 @@ files to GCS for Discovery Engine indexing.
 
 Called by BigQuery Remote Function.
 
+Environment Variables:
+  BUCKET_NAME: GCS bucket name (defaults to {PROJECT_ID}-pmc-articles)
+  GCP_PROJECT: GCP project ID (auto-set by Cloud Functions)
+
 @author williszhang@
 @date 2026-01-12
 """
 
 import json
+import os
 import functions_framework
 from flask import jsonify
 from google.cloud import storage
 
 # Initialize GCS client
 storage_client = storage.Client()
-BUCKET_NAME = "wz-capricorn-adk-pmc-articles"
+
+# Get bucket name from environment variable or use default
+# Default bucket: gps-g4g-1582-pmc-articles (shorter name to avoid global uniqueness conflicts)
+PROJECT_ID = os.environ.get('GCP_PROJECT', os.environ.get('GOOGLE_CLOUD_PROJECT', 'gps-gemini-for-government-1582'))
+BUCKET_NAME = os.environ.get('BUCKET_NAME', 'gps-gemini-for-government-1582-pmc-articles')
+
+print(f"Initialized with bucket: {BUCKET_NAME}")
 bucket = storage_client.bucket(BUCKET_NAME)
 
 

@@ -106,6 +106,8 @@ bq query "SELECT COUNT(*) as completed FROM pmc_articles.import_batch_status WHE
 ### Enable APIs
 
 ```bash
+PROJECT_ID="your-project-id"
+
 gcloud services enable \
   discoveryengine.googleapis.com \
   cloudfunctions.googleapis.com \
@@ -116,19 +118,103 @@ gcloud services enable \
   bigquery.googleapis.com \
   bigqueryconnection.googleapis.com \
   storage.googleapis.com \
-  --project=wz-capricorn-adk
+  --project=$PROJECT_ID
 ```
 
 ### Grant IAM Permissions
 
+⚠️ **IMPORTANT: Enterprise/Government Project Considerations**
+
+In enterprise or government GCP projects, organization policies often **block unauthenticated Cloud Functions**. This means:
+- `--allow-unauthenticated` flag is **not allowed**
+- Cloud Functions require authenticated invocation
+- Service accounts calling functions need explicit **Cloud Run Invoker** permission
+
+#### Complete IAM Permission Matrix
+
+| # | Service Account | Role | Purpose | When to Grant |
+|---|-----------------|------|---------|---------------|
+| 1 | `{PROJECT_NUMBER}-compute@developer.gserviceaccount.com` | `roles/discoveryengine.admin` | Cloud Run Job imports to Discovery Engine | Phase 1 Setup |
+| 2 | `{PROJECT_NUMBER}-compute@developer.gserviceaccount.com` | `roles/storage.objectCreator` | Cloud Function writes to GCS bucket | Phase 1 Setup |
+| 3 | `{PROJECT_NUMBER}-compute@developer.gserviceaccount.com` | `roles/bigquery.dataEditor` | Cloud Run Job writes to batch tracking table | Phase 1 Setup |
+| 4 | BQ Connection SA (auto-created) | `roles/run.invoker` | BQ Remote Function calls Cloud Function | Phase 2 (after BQ Connection created) |
+| 5 | `{PROJECT_NUMBER}-compute@developer.gserviceaccount.com` | `roles/run.invoker` | Workflow calls export function | Phase 4 Setup |
+| 6 | `{PROJECT_NUMBER}-compute@developer.gserviceaccount.com` | `roles/workflows.invoker` | Scheduler triggers Workflow | Phase 4 Setup |
+
+#### Step-by-Step IAM Setup
+
 ```bash
-PROJECT_ID="wz-capricorn-adk"
+PROJECT_ID="your-project-id"
 PROJECT_NUMBER=$(gcloud projects describe $PROJECT_ID --format='value(projectNumber)')
 
-# Cloud Run Job needs Discovery Engine access
+# =============================================================================
+# PHASE 1 IAM BINDINGS (run during initial setup)
+# =============================================================================
+
+# 1. Compute SA → Discovery Engine Admin (for Cloud Run Job importing to DE)
 gcloud projects add-iam-policy-binding $PROJECT_ID \
   --member="serviceAccount:${PROJECT_NUMBER}-compute@developer.gserviceaccount.com" \
   --role="roles/discoveryengine.admin"
+
+# 2. Compute SA → Storage Object Creator (for Cloud Function writing to GCS)
+gcloud projects add-iam-policy-binding $PROJECT_ID \
+  --member="serviceAccount:${PROJECT_NUMBER}-compute@developer.gserviceaccount.com" \
+  --role="roles/storage.objectCreator"
+
+# 3. Compute SA → BigQuery Data Editor (for Cloud Run Job writing batch status)
+gcloud projects add-iam-policy-binding $PROJECT_ID \
+  --member="serviceAccount:${PROJECT_NUMBER}-compute@developer.gserviceaccount.com" \
+  --role="roles/bigquery.dataEditor"
+
+# =============================================================================
+# PHASE 2 IAM BINDINGS (run after BQ Connection is created - see deploy.sh)
+# =============================================================================
+
+# 4. BQ Connection SA → Cloud Run Invoker
+# This is handled automatically by deploy.sh in bq_remote_function/
+
+# =============================================================================
+# PHASE 4 IAM BINDINGS (run during daily sync setup)
+# =============================================================================
+
+# 5. Compute SA → Cloud Run Invoker (for Workflow calling export function)
+gcloud projects add-iam-policy-binding $PROJECT_ID \
+  --member="serviceAccount:${PROJECT_NUMBER}-compute@developer.gserviceaccount.com" \
+  --role="roles/run.invoker"
+
+# 6. Compute SA → Workflows Invoker (for Scheduler triggering Workflow)
+gcloud projects add-iam-policy-binding $PROJECT_ID \
+  --member="serviceAccount:${PROJECT_NUMBER}-compute@developer.gserviceaccount.com" \
+  --role="roles/workflows.invoker"
+```
+
+#### BQ Remote Function Authentication Flow
+
+```
+┌─────────────────────────────────────────────────────────────────────────────┐
+│  BigQuery Query                                                              │
+│  SELECT pmc_articles.write_article_to_gcs(...)                              │
+└─────────────────────────┬───────────────────────────────────────────────────┘
+                          │
+                          ▼
+┌─────────────────────────────────────────────────────────────────────────────┐
+│  BQ Connection (CLOUD_RESOURCE type)                                         │
+│  Has its own service account: bq-abc123@gcp-sa-bigquery...                  │
+│  This SA needs: roles/run.invoker                                            │
+└─────────────────────────┬───────────────────────────────────────────────────┘
+                          │ Authenticated HTTP call
+                          ▼
+┌─────────────────────────────────────────────────────────────────────────────┐
+│  Cloud Function Gen2 (backed by Cloud Run)                                   │
+│  Deployed WITHOUT --allow-unauthenticated                                    │
+│  Verifies caller has run.invoker permission                                  │
+└─────────────────────────┬───────────────────────────────────────────────────┘
+                          │
+                          ▼
+┌─────────────────────────────────────────────────────────────────────────────┐
+│  GCS Bucket                                                                  │
+│  Function's SA (compute@) has storage.objectCreator                          │
+└─────────────────────────────────────────────────────────────────────────────┘
 ```
 
 ### Create Discovery Engine Datastore
@@ -175,15 +261,98 @@ Run `sql/create_hash_tracking_table.sql`:
 
 The BQ Remote Function approach leverages BigQuery's parallel execution for fast export.
 
-### Deploy the Remote Function
+### Step 2.1: Deploy the Cloud Function (Authenticated)
+
+⚠️ **Enterprise projects**: Deploy WITHOUT `--allow-unauthenticated`
 
 ```bash
 cd bq_remote_function
-./deploy.sh
+
+PROJECT_ID="your-project-id"
+REGION="us-central1"
+FUNCTION_NAME="pmc-write-to-gcs"
+
+# Deploy function - NO --allow-unauthenticated flag!
+gcloud functions deploy ${FUNCTION_NAME} \
+  --gen2 \
+  --runtime=python311 \
+  --region=${REGION} \
+  --source=. \
+  --entry-point=process_batch \
+  --trigger-http \
+  --memory=4096MB \
+  --cpu=2 \
+  --timeout=540s \
+  --min-instances=10 \
+  --max-instances=1000 \
+  --concurrency=80 \
+  --project=${PROJECT_ID}
 ```
 
-This creates:
-- Cloud Function: `pmc-write-to-gcs`
+### Step 2.2: Create BQ Connection
+
+```bash
+PROJECT_ID="your-project-id"
+REGION="us-central1"
+CONNECTION_ID="pmc-gcs-writer"
+
+# Create BigQuery connection
+bq mk --connection \
+  --connection_type='CLOUD_RESOURCE' \
+  --location=${REGION} \
+  --project_id=${PROJECT_ID} \
+  ${CONNECTION_ID}
+
+# Get the connection's service account
+BQ_SA=$(bq show --connection --format=prettyjson --location=${REGION} ${PROJECT_ID}.${REGION}.${CONNECTION_ID} | jq -r '.cloudResource.serviceAccountId')
+echo "BQ Connection Service Account: ${BQ_SA}"
+```
+
+### Step 2.3: Grant Invoker Permission to BQ Connection
+
+```bash
+PROJECT_ID="your-project-id"
+REGION="us-central1"
+FUNCTION_NAME="pmc-write-to-gcs"
+
+# Get BQ Connection SA from previous step, or re-fetch:
+BQ_SA=$(bq show --connection --format=prettyjson --location=${REGION} ${PROJECT_ID}.${REGION}.pmc-gcs-writer | jq -r '.cloudResource.serviceAccountId')
+
+# Grant Cloud Run Invoker to BQ Connection SA (for Gen2 functions backed by Cloud Run)
+gcloud run services add-iam-policy-binding ${FUNCTION_NAME} \
+  --region=${REGION} \
+  --member="serviceAccount:${BQ_SA}" \
+  --role="roles/run.invoker" \
+  --project=${PROJECT_ID}
+```
+
+### Step 2.4: Create BQ Remote Function in SQL
+
+```sql
+-- Create the remote function in BigQuery
+-- Replace PROJECT_ID, REGION, and function URL with your values
+
+CREATE OR REPLACE FUNCTION `PROJECT_ID.pmc_articles.write_article_to_gcs`(
+  pmc_id STRING,
+  title STRING,
+  author STRING,
+  article_text STRING,
+  pmid STRING,
+  license STRING,
+  pmc_link STRING,
+  article_citation STRING,
+  last_updated STRING,
+  retracted STRING,
+  article_file STRING
+) RETURNS STRING
+REMOTE WITH CONNECTION `PROJECT_ID.REGION.pmc-gcs-writer`
+OPTIONS (
+  endpoint = 'https://REGION-PROJECT_ID.cloudfunctions.net/pmc-write-to-gcs'
+);
+```
+
+**Summary of what gets created:**
+- Cloud Function: `pmc-write-to-gcs` (authenticated)
 - BQ Connection: `pmc-gcs-writer`
 - BQ Remote Function: `pmc_articles.write_article_to_gcs()`
 

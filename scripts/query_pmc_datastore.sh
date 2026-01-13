@@ -34,7 +34,7 @@ RESPONSE=$(curl -s -X POST \
   -H "Authorization: Bearer $(gcloud auth print-access-token)" \
   -H "Content-Type: application/json" \
   -H "X-Goog-User-Project: $PROJECT_ID" \
-  "https://us-discoveryengine.googleapis.com/v1alpha/projects/$PROJECT_ID/locations/us/collections/default_collection/dataStores/pmc-articles-us_pmc_articles_store/servingConfigs/default_search:search" \
+  "https://us-discoveryengine.googleapis.com/v1alpha/projects/$PROJECT_ID/locations/us/collections/default_collection/dataStores/pmc-articles/servingConfigs/default_search:search" \
   -d '{
     "query": "'"$QUERY"'",
     "pageSize": 5,

@@ -14,12 +14,12 @@
 #   gcloud workflows deploy pmc-sync \
 #     --location=us-central1 \
 #     --source=pmc_sync_workflow.yaml \
-#     --project=wz-capricorn-adk
+#     --project=gps-gemini-for-government-1582
 #
 # Execute:
 #   gcloud workflows run pmc-sync \
 #     --location=us-central1 \
-#     --project=wz-capricorn-adk
+#     --project=gps-gemini-for-government-1582
 #
 # @author williszhang@
 # @date 2026-01-12
@@ -30,10 +30,10 @@ main:
   steps:
     - init:
         assign:
-          - project_id: "wz-capricorn-adk"
+          - project_id: "gps-gemini-for-government-1582"
           - location: "us"
           - data_store_id: "pmc-articles"
-          - bucket_name: "wz-capricorn-adk-pmc-articles"
+          - bucket_name: "gps-gemini-for-government-1582-pmc-articles"
           - de_batch_size: 100000  # Discovery Engine 100K limit per import
           - export_function_url: ${"https://us-central1-" + project_id + ".cloudfunctions.net/pmc-export-changes"}
           - status_function_url: ${"https://us-central1-" + project_id + ".cloudfunctions.net/pmc-sync-status"}

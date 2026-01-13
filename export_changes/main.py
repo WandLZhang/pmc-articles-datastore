@@ -34,8 +34,8 @@ def log(msg):
     print(msg, flush=True)
 
 # Configuration
-PROJECT_ID = "wz-capricorn-adk"
-BUCKET_NAME = f"{PROJECT_ID}-pmc-articles"
+PROJECT_ID = "gps-gemini-for-government-1582"
+BUCKET_NAME = "gps-gemini-for-government-1582-pmc-articles"
 DATASET = "pmc_articles"
 BATCH_SIZE = 10000  # Process in batches to manage memory
 
