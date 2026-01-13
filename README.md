@@ -24,7 +24,7 @@ Syncs 2.15M PubMed Central articles from BigQuery to Vertex AI Search (Discovery
 │                     │                                   │  ↓                  │
 │  2. Cloud Run Job   │                                   │  export_changes     │
 │     imports to DE   │                                   │  ↓                  │
-│     (38 batches)    │                                   │  Import to DE       │
+│     (41 batches)    │                                   │  Import to DE       │
 └─────────────────────┘                                   └─────────────────────┘
                                       │
                                       ▼
@@ -55,15 +55,49 @@ CREATE TABLE IF NOT EXISTS \`wz-capricorn-adk.pmc_articles.import_batch_status\`
   updated_at TIMESTAMP
 )"
 
-# 4. Deploy and run import job
+# 4. Deploy and run import job (SAFER settings!)
 cd import_job
 gcloud run jobs deploy pmc-import-job --source=. --region=us-central1 \
-  --memory=1Gi --cpu=1 --task-timeout=3600 --max-retries=10 --tasks=38 --parallelism=1
+  --memory=1Gi --cpu=1 --task-timeout=3600 \
+  --max-retries=1 --tasks=41 --parallelism=10
 gcloud run jobs execute pmc-import-job --region=us-central1
 
-# 5. Check progress (re-run job until all 38 batches SUCCESS)
+# 5. Check progress (re-run job until all 41 batches SUCCESS)
 bq query "SELECT COUNT(*) as completed FROM pmc_articles.import_batch_status WHERE status='SUCCESS'"
 ```
+
+---
+
+## ⚠️ CRITICAL LESSONS LEARNED
+
+### Discovery Engine Rate Limits
+
+| Setting | WRONG ❌ | RIGHT ✅ | Why |
+|---------|----------|----------|-----|
+| `parallelism` | 41 | **5-10** | 41 parallel imports overwhelms DE indexing |
+| `max-retries` | 10 | **1-2** | Each retry creates a new DE operation → pile-up |
+
+**What happens with wrong settings:**
+- 41 parallel tasks hit DE simultaneously
+- DE can't index fast enough → "temporarily exhausted" errors
+- Each task retries 10 times → 410 duplicate operations queued!
+- Massive indexing backlog, hours to clear
+
+**Correct approach:**
+- Low parallelism (5-10) prevents overwhelming DE
+- Low retries (1-2) prevents operation pile-up
+- Job is idempotent (BQ tracking) - just re-run to catch failures
+
+### Batch Size Matters
+
+**PMC116-124 are 46K-57K files EACH.** They cannot be paired!
+
+| Prefix | Files | Can Pair? |
+|--------|-------|-----------|
+| PMC100-115 | 18K-24K | ✅ Yes (2 per batch) |
+| PMC116-124 | 46K-57K | ❌ No (each alone) |
+| PMC125-129 | 27K-33K | ✅ Yes (combine) |
+| PMC13-99 | 4K-24K | ✅ Yes (4 per batch) |
 
 ---
 
@@ -199,17 +233,18 @@ With 2.15M documents, we can't import all at once. Our solution:
 - Use GCS wildcard patterns like `gs://bucket/articles/PMC100*.json`
 - Group files by PMC ID prefix (PMC100, PMC101, etc.)
 - Each prefix < 100K files, so each wildcard import succeeds
-- 38 total batches cover all 2.15M files
+- **41 total batches** cover all 2.15M files
 
 ### Prefix Distribution (verified via BigQuery)
 
-| Prefix Type | Prefixes | Files per prefix | Strategy |
-|-------------|----------|------------------|----------|
-| PMC10x, PMC11x, PMC12x | 30 (6-char) | 20K-57K each | 2 per batch |
-| PMC13-PMC99 | 87 (5-char) | 4K-25K each | 4 per batch |
-| PMC2x | 1 (4-char) | 44K | 1 batch |
+| Batch | Prefixes | Files | Notes |
+|-------|----------|-------|-------|
+| 0-7 | PMC100-115 (pairs) | 39K-48K | Pairs of 2 |
+| 8-16 | PMC116-124 | 46K-57K | **Each alone!** |
+| 17 | PMC125-129 | 89K | Combined |
+| 18-39 | PMC13-99, PMC2 | 4K-92K | Groups of 3-4 |
 
-**Total: 38 batches**, all under 100K files each.
+**Total: 41 batches**, all verified under 100K files each via BQ query.
 
 ### Create Batch Tracking Table (CRITICAL!)
 
@@ -225,7 +260,7 @@ CREATE TABLE IF NOT EXISTS `wz-capricorn-adk.pmc_articles.import_batch_status` (
 );
 ```
 
-### Deploy Import Job
+### Deploy Import Job (SAFE SETTINGS!)
 
 ```bash
 cd import_job
@@ -237,21 +272,24 @@ gcloud run jobs deploy pmc-import-job \
   --memory=1Gi \
   --cpu=1 \
   --task-timeout=3600 \
-  --max-retries=10 \
-  --tasks=38 \
-  --parallelism=1
+  --max-retries=1 \
+  --tasks=41 \
+  --parallelism=10
 ```
 
-**Why parallelism=1?** Rate limits. Discovery Engine has API rate limits that cause failures with parallel requests.
-
-**Why max-retries=10?** Transient failures happen. Retries + idempotent INCREMENTAL mode = eventual success.
+⚠️ **Settings Explained:**
+- `--tasks=41`: 41 batches to import
+- `--parallelism=10`: Max 10 concurrent (prevents overwhelming DE)
+- `--max-retries=1`: 1 retry only (prevents operation pile-up)
+- `--task-timeout=3600`: 1 hour per batch (enough for ~90K files)
 
 ### Execute Import Job
 
 ```bash
 gcloud run jobs execute pmc-import-job \
   --region=us-central1 \
-  --project=wz-capricorn-adk
+  --project=wz-capricorn-adk \
+  --async
 ```
 
 ### Monitor Progress
@@ -274,15 +312,15 @@ ORDER BY batch_id;
 
 ### Re-run Until Complete
 
-The job is **idempotent** - it skips already-successful batches. Keep running until all 38 succeed:
+The job is **idempotent** - it skips already-successful batches. Keep running until all 41 succeed:
 
 ```bash
 # Check if complete
 bq query --project_id=wz-capricorn-adk --use_legacy_sql=false \
   "SELECT COUNT(*) as completed FROM pmc_articles.import_batch_status WHERE status='SUCCESS'"
 
-# If < 38, re-run
-gcloud run jobs execute pmc-import-job --region=us-central1 --project=wz-capricorn-adk
+# If < 41, re-run
+gcloud run jobs execute pmc-import-job --region=us-central1 --project=wz-capricorn-adk --async
 ```
 
 ---
@@ -349,8 +387,13 @@ gcloud scheduler jobs create http pmc-daily-sync \
 3. **If changes exist:**
    - Export function writes new JSON files to GCS
    - Workflow imports URIs to DE with `INCREMENTAL` mode
-   - INCREMENTAL = same `pmc_id` gets replaced (no duplicates)
+   - INCREMENTAL = same `pmc_id` gets **replaced** (updated, no duplicates)
 4. **Hash table updated** with new content hashes
+
+**About INCREMENTAL mode:**
+- Same ID + same content → skips (no work)
+- Same ID + different content → **replaces** (updates article)
+- New ID → adds
 
 ---
 
@@ -366,7 +409,7 @@ pmc_articles_datastore/
 │   ├── deploy.sh                      # Deployment script
 │   └── requirements.txt
 ├── import_job/                        # PHASE 3: Initial DE import (WILDCARD)
-│   ├── main.py                        # Cloud Run Job (38 batches, uses wildcards)
+│   ├── main.py                        # Cloud Run Job (41 batches, wildcards)
 │   ├── Procfile
 │   └── requirements.txt
 ├── export_changes/                    # PHASE 4: Daily sync export
@@ -375,7 +418,6 @@ pmc_articles_datastore/
 ├── workflows/
 │   └── pmc_sync_workflow.yaml         # Daily sync orchestration
 └── scripts/
-    ├── initial_wildcard_import.py     # Local test script for wildcards
     └── query_pmc_datastore.sh         # Test search queries
 ```
 
@@ -393,18 +435,23 @@ pmc_articles_datastore/
 The source `last_updated` field is unreliable (often NULL or stale). We compute `MD5(title + article_text)` to detect actual content changes.
 
 ### Why INCREMENTAL Mode?
-Discovery Engine's `reconciliationMode: "INCREMENTAL"` uses document `id` as unique key. Same ID = replace. This makes imports idempotent (safe to retry).
+Discovery Engine's `reconciliationMode: "INCREMENTAL"` uses document `id` as unique key. Same ID = replace. This makes imports idempotent (safe to retry) and handles updates.
 
 ### Why BQ Batch Tracking?
-- Cloud Run Jobs retry up to 10 times, but failures can still happen
+- Cloud Run Jobs can fail or timeout
 - BQ table records SUCCESS/FAILED per batch
 - Job skips successful batches on re-run
-- Keep re-running until all 38 batches succeed = guaranteed complete
+- Keep re-running until all 41 batches succeed = guaranteed complete
 
-### Why BQ Remote Function for Export?
-- BigQuery handles parallelization automatically
-- Much faster than serial Cloud Function calls
-- 2.15M exports in ~30-60 minutes
+### Why Low Parallelism (10)?
+- Discovery Engine indexing has limits
+- Too many parallel imports → indexing backlog → "temporarily exhausted" errors
+- 10 concurrent is a safe balance of speed vs. stability
+
+### Why Low Max-Retries (1)?
+- Each retry creates a NEW Discovery Engine operation
+- With max-retries=10, a failing batch creates 10 duplicate ops
+- Better to fail fast and re-run the whole job
 
 ---
 
@@ -413,9 +460,8 @@ Discovery Engine's `reconciliationMode: "INCREMENTAL"` uses document `id` as uni
 ### Check Discovery Engine Document Count
 
 ```bash
-curl -s -H "Authorization: Bearer $(gcloud auth print-access-token)" \
-  "https://us-discoveryengine.googleapis.com/v1alpha/projects/wz-capricorn-adk/locations/us/collections/default_collection/dataStores/pmc-articles" \
-  | jq '.documentCount'
+# Via Console: Cloud Console > Discovery Engine > pmc-articles > Overview
+# Shows "Number of documents: X"
 ```
 
 ### Check GCS File Count
@@ -436,6 +482,15 @@ ORDER BY batch_id;
 SELECT status, COUNT(*) as batches, SUM(success_count) as docs
 FROM `wz-capricorn-adk.pmc_articles.import_batch_status`
 GROUP BY status;
+```
+
+### Check DE Operations (how many pending?)
+
+```bash
+curl -s -H "Authorization: Bearer $(gcloud auth print-access-token)" \
+  -H "x-goog-user-project: wz-capricorn-adk" \
+  "https://us-discoveryengine.googleapis.com/v1alpha/projects/wz-capricorn-adk/locations/us/collections/default_collection/dataStores/pmc-articles/branches/default_branch/operations" \
+  | jq '[.operations[] | select(.done != true)] | length'
 ```
 
 ### Test Search Query
@@ -465,7 +520,7 @@ gcloud workflows executions list pmc-sync \
 | Table | Purpose |
 |-------|---------|
 | `pmc_articles.article_hashes` | Tracks all articles with content hash for change detection |
-| `pmc_articles.import_batch_status` | Tracks which import batches (0-37) have succeeded |
+| `pmc_articles.import_batch_status` | Tracks which import batches (0-40) have succeeded |
 | `pmc_articles.current_hashes` (view) | Computes current MD5 hashes from source |
 | `pmc_articles.changed_articles` (view) | Finds articles that need sync |
 
@@ -477,5 +532,5 @@ gcloud workflows executions list pmc-sync \
 |-------|----------|-------|
 | Phase 1: Setup | 15 min | APIs, IAM, Datastore |
 | Phase 2: GCS Export | 30-60 min | BQ Remote Function, parallel |
-| Phase 3: DE Import | 2-4 hours | 38 batches, 1 at a time |
+| Phase 3: DE Import | 1-2 hours | 41 batches, parallelism=10 |
 | Phase 4: Daily Sync | Ongoing | Automated at 3 AM UTC |
