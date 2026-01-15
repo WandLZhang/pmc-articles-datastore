@@ -1,79 +1,95 @@
 -- =============================================================================
 -- @file create_hash_tracking_table.sql
--- @brief Creates the hash tracking table for detecting article changes
+-- @brief All BQ tables/views for PMC articles sync to Discovery Engine
 --
--- @details This table stores the content hash of each article from the last
--- successful sync. Daily, we compare current hashes against this table to
--- identify new and changed articles.
+-- @details
+--   TABLES:
+--     - article_hashes: Tracks current content hash of each synced article
+--     - changed_articles_log: Historical record of all detected changes
+--     - import_batch_status: Tracks bulk import job batches
 --
--- The table stores:
---   - pmc_id: Unique article identifier
---   - content_hash: MD5 hash of article content
---   - last_synced: Timestamp when this article was last synced to Discovery Engine
---   - source_last_updated: The last_updated value from the source (for reference)
+--   VIEWS:
+--     - articles_deduped: Deduplicates public PMC dataset
+--     - current_hashes: Computes MD5 hash of current article content
+--     - pending_changes: Shows changes not yet processed (for daily job to read)
 --
--- IMPORTANT: Update PROJECT_ID below before running!
+-- WORKFLOW:
+--   1. Scheduled query runs daily: INSERT INTO changed_articles_log (from hash diff)
+--   2. Daily sync job reads pending_changes view
+--   3. Job submits to DE, updates changed_articles_log.status and article_hashes
 --
 -- @author williszhang@
--- @date 2026-01-12
+-- @date 2026-01-14
 -- =============================================================================
 
 -- ============================================================================
--- CONFIGURATION: Update this for your project
+-- DATASET
 -- ============================================================================
--- Project ID: gps-gemini-for-government-1582
-
--- Create the dataset if it doesn't exist
 CREATE SCHEMA IF NOT EXISTS `gps-gemini-for-government-1582.pmc_articles`
 OPTIONS (
   location = 'US',
   description = 'PMC Articles sync tracking and staging tables'
 );
 
--- Create the hash tracking table
+-- ============================================================================
+-- TABLE: article_hashes
+-- Purpose: Stores the content hash of each article at last sync
+-- Used for: Change detection (compare with current_hashes view)
+-- ============================================================================
 CREATE TABLE IF NOT EXISTS `gps-gemini-for-government-1582.pmc_articles.article_hashes` (
   pmc_id STRING NOT NULL,
   content_hash STRING NOT NULL,
   last_synced TIMESTAMP NOT NULL,
   source_last_updated TIMESTAMP,
   title STRING,
-  -- Discovery Engine import tracking
-  de_import_status STRING,           -- NULL=pending, 'SUBMITTED', 'SUCCESS', 'FAILED'
-  de_import_batch INT64,             -- Which batch number (0-21 for 2.15M docs)
-  de_import_timestamp TIMESTAMP,     -- When submitted to DE
-  de_import_operation STRING,        -- DE operation ID for tracking
   PRIMARY KEY (pmc_id) NOT ENFORCED
 )
 OPTIONS (
-  description = 'Tracks content hashes and DE import status of PMC articles'
+  description = 'Tracks content hashes of PMC articles at time of last sync'
 );
 
--- View for pending imports (not yet imported to Discovery Engine)
-CREATE OR REPLACE VIEW `gps-gemini-for-government-1582.pmc_articles.pending_de_imports` AS
-SELECT 
-  pmc_id,
-  content_hash,
-  title,
-  last_synced
-FROM `gps-gemini-for-government-1582.pmc_articles.article_hashes`
-WHERE de_import_status IS NULL OR de_import_status = 'FAILED';
+-- ============================================================================
+-- TABLE: changed_articles_log
+-- Purpose: Historical record of all detected changes with status tracking
+-- Used for: Daily job reads PENDING records, historical troubleshooting
+-- ============================================================================
+CREATE TABLE IF NOT EXISTS `gps-gemini-for-government-1582.pmc_articles.changed_articles_log` (
+  pmc_id STRING NOT NULL,
+  detected_date DATE NOT NULL,           -- When change was detected
+  change_type STRING,                     -- 'NEW' or 'UPDATED'
+  old_hash STRING,                        -- Previous hash (NULL if NEW)
+  new_hash STRING NOT NULL,               -- Current hash
+  status STRING DEFAULT 'PENDING',        -- 'PENDING', 'SUBMITTED', 'FAILED'
+  processed_at TIMESTAMP,                 -- When job processed this record
+  de_operation_id STRING,                 -- DE import operation ID
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP()
+)
+PARTITION BY detected_date
+CLUSTER BY status, pmc_id
+OPTIONS (
+  description = 'Historical log of all detected article changes with processing status'
+);
 
--- View for import summary by batch
-CREATE OR REPLACE VIEW `gps-gemini-for-government-1582.pmc_articles.de_import_summary` AS
-SELECT 
-  de_import_batch,
-  de_import_status,
-  COUNT(*) as article_count,
-  MIN(de_import_timestamp) as started_at,
-  MAX(de_import_timestamp) as ended_at
-FROM `gps-gemini-for-government-1582.pmc_articles.article_hashes`
-WHERE de_import_batch IS NOT NULL
-GROUP BY de_import_batch, de_import_status
-ORDER BY de_import_batch, de_import_status;
+-- ============================================================================
+-- TABLE: import_batch_status
+-- Purpose: Tracks bulk import job batches (0-40) for initial load
+-- Used for: One-time bulk import tracking
+-- ============================================================================
+CREATE TABLE IF NOT EXISTS `gps-gemini-for-government-1582.pmc_articles.import_batch_status` (
+  batch_id INT64,
+  status STRING,        -- 'SUBMITTED', 'SUCCESS', 'FAILED'
+  success_count INT64,
+  error STRING,
+  updated_at TIMESTAMP
+)
+OPTIONS (
+  description = 'Tracks bulk import job batches'
+);
 
--- Create a view that deduplicates the public dataset
--- Takes the record with the most recent last_updated per pmc_id
--- If last_updated is NULL for all records, takes the first one
+-- ============================================================================
+-- VIEW: articles_deduped
+-- Purpose: Deduplicates the public PMC dataset (takes latest per pmc_id)
+-- ============================================================================
 CREATE OR REPLACE VIEW `gps-gemini-for-government-1582.pmc_articles.articles_deduped` AS
 WITH ranked_articles AS (
   SELECT 
@@ -102,26 +118,32 @@ SELECT
 FROM ranked_articles
 WHERE rn = 1;
 
--- Create a view that computes current content hashes
+-- ============================================================================
+-- VIEW: current_hashes
+-- Purpose: Computes MD5 hash of current article content
+-- ============================================================================
 CREATE OR REPLACE VIEW `gps-gemini-for-government-1582.pmc_articles.current_hashes` AS
 SELECT 
   pmc_id,
-  -- Hash the title + article_text to detect content changes
-  -- Using MD5 for speed; collision risk is negligible for this use case
   TO_HEX(MD5(CONCAT(
     COALESCE(title, ''),
-    '|||',  -- Separator to avoid collision between different field combinations
+    '|||',
     COALESCE(article_text, '')
   ))) as content_hash,
   title,
   last_updated
 FROM `gps-gemini-for-government-1582.pmc_articles.articles_deduped`;
 
--- Create a view that identifies changed/new articles
-CREATE OR REPLACE VIEW `gps-gemini-for-government-1582.pmc_articles.changed_articles` AS
+-- ============================================================================
+-- VIEW: detected_changes
+-- Purpose: Shows articles where current hash differs from tracked hash
+-- Used by: Scheduled query to populate changed_articles_log
+-- ============================================================================
+CREATE OR REPLACE VIEW `gps-gemini-for-government-1582.pmc_articles.detected_changes` AS
 SELECT 
   c.pmc_id,
-  c.content_hash,
+  c.content_hash as new_hash,
+  h.content_hash as old_hash,
   c.title,
   c.last_updated,
   CASE 
@@ -131,17 +153,43 @@ SELECT
 FROM `gps-gemini-for-government-1582.pmc_articles.current_hashes` c
 LEFT JOIN `gps-gemini-for-government-1582.pmc_articles.article_hashes` h 
   ON c.pmc_id = h.pmc_id
-WHERE h.pmc_id IS NULL              -- New article (not in tracking table)
-   OR h.content_hash != c.content_hash;  -- Changed article (hash differs)
+WHERE h.pmc_id IS NULL 
+   OR h.content_hash != c.content_hash;
 
--- Create the batch tracking table for import job
-CREATE TABLE IF NOT EXISTS `gps-gemini-for-government-1582.pmc_articles.import_batch_status` (
-  batch_id INT64,
-  status STRING,        -- 'SUCCESS' or 'FAILED'
-  success_count INT64,  -- Documents imported
-  error STRING,         -- Error message if failed
-  updated_at TIMESTAMP
-)
-OPTIONS (
-  description = 'Tracks which import batches (0-40) have succeeded'
-);
+-- ============================================================================
+-- VIEW: pending_changes
+-- Purpose: Shows PENDING records from changed_articles_log for today
+-- Used by: Daily sync job reads from this view
+-- ============================================================================
+CREATE OR REPLACE VIEW `gps-gemini-for-government-1582.pmc_articles.pending_changes` AS
+SELECT 
+  pmc_id,
+  detected_date,
+  change_type,
+  new_hash,
+  created_at
+FROM `gps-gemini-for-government-1582.pmc_articles.changed_articles_log`
+WHERE status = 'PENDING'
+ORDER BY pmc_id;
+
+-- ============================================================================
+-- SCHEDULED QUERY: detect_daily_changes
+-- Purpose: Runs daily to insert new changes into changed_articles_log
+-- Schedule: Run this daily BEFORE the sync job
+-- ============================================================================
+-- 
+-- INSERT INTO `gps-gemini-for-government-1582.pmc_articles.changed_articles_log`
+--   (pmc_id, detected_date, change_type, old_hash, new_hash, status)
+-- SELECT 
+--   pmc_id,
+--   CURRENT_DATE() as detected_date,
+--   change_type,
+--   old_hash,
+--   new_hash,
+--   'PENDING' as status
+-- FROM `gps-gemini-for-government-1582.pmc_articles.detected_changes`
+-- WHERE pmc_id NOT IN (
+--   SELECT pmc_id 
+--   FROM `gps-gemini-for-government-1582.pmc_articles.changed_articles_log`
+--   WHERE status = 'PENDING'
+-- );

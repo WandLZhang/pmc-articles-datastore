@@ -2,13 +2,10 @@
 # @file pmc_sync_workflow.yaml
 # @brief Cloud Workflow for PMC articles daily incremental sync
 #
-# @details This workflow handles daily incremental sync:
-#   1. Checks for pending changes
-#   2. Calls export function to write changed articles to GCS
-#   3. Imports ONLY the exported files (not all files in bucket)
-#   4. Handles batching if >100K files (Discovery Engine limit)
-#
-# For initial bulk load, use scripts/initial_import.sh instead.
+# @details This workflow:
+#   1. Runs detection query to find changed articles → changed_articles_log
+#   2. Counts pending records
+#   3. Triggers pmc-daily-sync Cloud Run Job with dynamic task count
 #
 # Deploy:
 #   gcloud workflows deploy pmc-sync \
@@ -17,12 +14,10 @@
 #     --project=gps-gemini-for-government-1582
 #
 # Execute:
-#   gcloud workflows run pmc-sync \
-#     --location=us-central1 \
-#     --project=gps-gemini-for-government-1582
+#   gcloud workflows run pmc-sync --location=us-central1
 #
 # @author williszhang@
-# @date 2026-01-12
+# @date 2026-01-14
 # =============================================================================
 
 main:
@@ -31,248 +26,143 @@ main:
     - init:
         assign:
           - project_id: "gps-gemini-for-government-1582"
-          - location: "us"
-          - data_store_id: "pmc-articles"
-          - bucket_name: "gps-gemini-for-government-1582-pmc-articles"
-          - de_batch_size: 100000  # Discovery Engine 100K limit per import
-          - export_function_url: ${"https://us-central1-" + project_id + ".cloudfunctions.net/pmc-export-changes"}
-          - status_function_url: ${"https://us-central1-" + project_id + ".cloudfunctions.net/pmc-sync-status"}
+          - region: "us-central1"
+          - dataset: "pmc_articles"
+          - job_name: "pmc-daily-sync"
+          - batch_size: 100
 
     - log_start:
         call: sys.log
         args:
-          text: "Starting PMC daily incremental sync workflow"
+          text: "Starting PMC daily sync workflow"
           severity: INFO
 
     # =========================================================================
-    # STEP 1: Check current sync status
+    # STEP 1: Detect changed articles and insert into changed_articles_log
     # =========================================================================
-    - check_status:
-        call: http.get
+    - detect_changes:
+        call: googleapis.bigquery.v2.jobs.query
         args:
-          url: ${status_function_url}
-          auth:
-            type: OAuth2
-        result: status_response
+          projectId: ${project_id}
+          body:
+            query: |
+              INSERT INTO `gps-gemini-for-government-1582.pmc_articles.changed_articles_log`
+                (pmc_id, detected_date, change_type, old_hash, new_hash, status)
+              SELECT 
+                pmc_id,
+                CURRENT_DATE() as detected_date,
+                change_type,
+                old_hash,
+                new_hash,
+                'PENDING' as status
+              FROM `gps-gemini-for-government-1582.pmc_articles.detected_changes`
+              WHERE pmc_id NOT IN (
+                SELECT pmc_id 
+                FROM `gps-gemini-for-government-1582.pmc_articles.changed_articles_log`
+                WHERE status = 'PENDING'
+              )
+            useLegacySql: false
+            timeoutMs: 600000
+        result: detect_result
 
-    - log_status:
+    - log_detect:
         call: sys.log
         args:
-          text: '${"Pending changes: " + string(status_response.body.pending_changes)}'
+          text: '${"Detection complete: " + string(detect_result.numDmlAffectedRows) + " new changes found"}'
+          severity: INFO
+
+    # =========================================================================
+    # STEP 2: Count pending changes
+    # =========================================================================
+    - count_pending:
+        call: googleapis.bigquery.v2.jobs.query
+        args:
+          projectId: ${project_id}
+          body:
+            query: "SELECT COUNT(*) as cnt FROM `gps-gemini-for-government-1582.pmc_articles.pending_changes`"
+            useLegacySql: false
+        result: count_result
+
+    - extract_count:
+        assign:
+          - pending_count: ${int(count_result.rows[0].f[0].v)}
+
+    - log_pending:
+        call: sys.log
+        args:
+          text: '${"Pending changes: " + string(pending_count)}'
           severity: INFO
 
     - check_any_pending:
         switch:
-          - condition: ${status_response.body.pending_changes == 0}
+          - condition: ${pending_count == 0}
             next: no_changes_exit
 
     # =========================================================================
-    # STEP 2: Export changed articles to GCS
+    # STEP 3: Calculate task count and execute Cloud Run Job
     # =========================================================================
-    - export_changes:
-        call: http.post
-        args:
-          url: ${export_function_url}
-          auth:
-            type: OAuth2
-          body:
-            mode: "changed"
-          timeout: 3600  # 1 hour timeout
-        result: export_result
-
-    - log_export:
-        call: sys.log
-        args:
-          text: '${"Export complete - exported: " + string(export_result.body.success_count) + ", errors: " + string(export_result.body.error_count)}'
-          severity: INFO
-
-    - check_export_success:
-        switch:
-          - condition: ${export_result.body.success_count == 0}
-            next: no_changes_exit
-
-    # =========================================================================
-    # STEP 3: Import to Discovery Engine (only exported files)
-    # =========================================================================
-    - log_import_start:
-        call: sys.log
-        args:
-          text: '${"Starting import of " + string(len(export_result.body.gcs_uris)) + " files to Discovery Engine..."}'
-          severity: INFO
-
-    - calculate_batches:
+    - calculate_tasks:
         assign:
-          - total_uris: ${len(export_result.body.gcs_uris)}
-          - all_uris: ${export_result.body.gcs_uris}
-          - total_batches: ${int((total_uris + de_batch_size - 1) / de_batch_size)}
-          - batch_num: 0
-          - import_operations: []
+          - task_count: ${int((pending_count + batch_size - 1) / batch_size)}
+          - parallelism: ${if(task_count > 100, 100, task_count)}
 
-    - log_batch_plan:
+    - log_task_plan:
         call: sys.log
         args:
-          text: '${"Will import in " + string(total_batches) + " batch(es)"}'
+          text: '${"Will run " + string(task_count) + " tasks with parallelism " + string(parallelism)}'
           severity: INFO
 
-    # Single batch case (most common for daily sync)
-    - check_single_batch:
-        switch:
-          - condition: ${total_uris <= de_batch_size}
-            next: import_single_batch
-        next: import_multi_batch_loop
-
-    # ----- Single Batch Import -----
-    - import_single_batch:
+    - execute_sync_job:
         try:
           call: http.post
           args:
-            url: '${"https://" + location + "-discoveryengine.googleapis.com/v1alpha/projects/" + project_id + "/locations/" + location + "/collections/default_collection/dataStores/" + data_store_id + "/branches/default_branch/documents:import"}'
+            url: '${"https://run.googleapis.com/v2/projects/" + project_id + "/locations/" + region + "/jobs/" + job_name + ":run"}'
             auth:
               type: OAuth2
             body:
-              gcsSource:
-                inputUris: ${all_uris}
-                dataSchema: "content"
-              reconciliationMode: "INCREMENTAL"
-          result: import_response
+              overrides:
+                taskCount: ${task_count}
+                containerOverrides:
+                  - args: []
+            timeout: 60
+          result: job_execution
         retry:
           predicate: ${default_retry_predicate}
           max_retries: 3
           backoff:
-            initial_delay: 30
-            max_delay: 300
-            multiplier: 2
-
-    - log_single_import_started:
-        call: sys.log
-        args:
-          text: '${"Import operation started: " + import_response.body.name}'
-          severity: INFO
-        next: poll_import_single
-
-    # ----- Multi Batch Import (rare, for >100K daily changes) -----
-    - import_multi_batch_loop:
-        switch:
-          - condition: ${batch_num >= total_batches}
-            next: log_all_imports_complete
-
-    - calculate_batch_uris:
-        assign:
-          - start_idx: ${batch_num * de_batch_size}
-          - end_idx_raw: ${(batch_num + 1) * de_batch_size}
-          - end_idx: ${if(end_idx_raw > total_uris, total_uris, end_idx_raw)}
-          # Note: Cloud Workflows doesn't support list slicing directly
-          # For >100K case, we'd need a subworkflow or Cloud Function helper
-          # For now, log a warning and import what we can
-          
-    - log_batch_warning:
-        call: sys.log
-        args:
-          text: '${"MULTI-BATCH: Processing batch " + string(batch_num + 1) + " of " + string(total_batches) + " - this needs manual handling for >100K"}'
-          severity: WARNING
-        next: increment_and_continue
-
-    - increment_and_continue:
-        assign:
-          - batch_num: ${batch_num + 1}
-        next: import_multi_batch_loop
-
-    - log_all_imports_complete:
-        call: sys.log
-        args:
-          text: "All import batches initiated (multi-batch mode)"
-          severity: INFO
-        next: return_success
-
-    # =========================================================================
-    # STEP 4: Poll for import completion (single batch case)
-    # =========================================================================
-    - poll_import_single:
-        assign:
-          - operation_done: false
-          - poll_count: 0
-          - max_polls: 60  # 30 min max wait
-
-    - poll_loop:
-        switch:
-          - condition: ${operation_done == true}
-            next: return_success
-          - condition: ${poll_count >= max_polls}
-            next: timeout_exit
-
-    - get_operation_status:
-        try:
-          call: http.get
-          args:
-            url: '${"https://" + location + "-discoveryengine.googleapis.com/v1alpha/" + import_response.body.name}'
-            auth:
-              type: OAuth2
-          result: operation_status
-        retry:
-          predicate: ${default_retry_predicate}
-          max_retries: 3
-          backoff:
-            initial_delay: 5
+            initial_delay: 10
             max_delay: 60
             multiplier: 2
 
-    - check_done:
-        switch:
-          - condition: ${default(map.get(operation_status.body, "done"), false) == true}
-            assign:
-              - operation_done: true
-            next: poll_loop
-
-    - wait_before_retry:
-        call: sys.sleep
+    - log_job_started:
+        call: sys.log
         args:
-          seconds: 30
-
-    - increment_poll:
-        assign:
-          - poll_count: ${poll_count + 1}
-        next: poll_loop
+          text: '${"Daily sync job started: " + job_execution.body.name}'
+          severity: INFO
 
     # =========================================================================
     # Return results
     # =========================================================================
     - return_success:
-        call: sys.log
-        args:
-          text: "Sync complete!"
-          severity: INFO
-        next: final_return
-
-    - final_return:
         return:
-          status: "complete"
-          articles_exported: ${export_result.body.success_count}
-          export_errors: ${export_result.body.error_count}
-          files_imported: ${total_uris}
+          status: "job_started"
+          new_changes_detected: ${detect_result.numDmlAffectedRows}
+          pending_changes: ${pending_count}
+          task_count: ${task_count}
+          job_execution: ${job_execution.body.name}
 
     - no_changes_exit:
         call: sys.log
         args:
-          text: "No changes detected, skipping sync"
+          text: "No pending changes, skipping sync"
           severity: INFO
         next: return_no_changes
 
     - return_no_changes:
         return:
           status: "no_changes"
-          message: "No new or changed articles to sync"
-
-    - timeout_exit:
-        call: sys.log
-        args:
-          text: "Import operation timed out"
-          severity: WARNING
-        next: return_timeout
-
-    - return_timeout:
-        return:
-          status: "timeout"
-          message: "Import operation did not complete within 30 minutes"
+          new_changes_detected: ${detect_result.numDmlAffectedRows}
+          message: "No pending articles to sync"
 
 default_retry_predicate:
   params: [e]

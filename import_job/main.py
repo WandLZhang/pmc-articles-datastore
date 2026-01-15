@@ -153,46 +153,45 @@ def import_batch(prefixes: tuple, access_token: str) -> Dict:
         return {"success": False, "error": response.text}
 
 
-def poll_operation(operation_id: str, access_token: str, timeout_seconds: int = 3000) -> Dict:
-    """Poll a DE operation until complete or timeout."""
+def verify_operation_accepted(operation_id: str, access_token: str, max_retries: int = 5) -> Dict:
+    """
+    Verify DE accepted the import by checking operation has totalCount.
+    Fire-and-forget mode: don't wait for completion, just confirm receipt.
+    """
     url = f"https://{LOCATION}-discoveryengine.googleapis.com/v1alpha/{operation_id}"
     headers = {
         "Authorization": f"Bearer {access_token}",
         "x-goog-user-project": PROJECT_ID
     }
     
-    start_time = time.time()
-    poll_interval = 30
-    
-    while time.time() - start_time < timeout_seconds:
+    for attempt in range(max_retries):
         try:
             response = requests.get(url, headers=headers, timeout=60)
             if response.status_code == 200:
                 result = response.json()
-                if result.get("done", False):
-                    if "error" in result:
-                        return {"done": True, "success": False, "error": result["error"]}
-                    
-                    metadata = result.get("metadata", {})
-                    success_count = int(metadata.get("successCount", 0))
-                    failure_count = int(metadata.get("failureCount", 0))
+                metadata = result.get("metadata", {})
+                total_count = metadata.get("totalCount")
+                
+                # Success criteria: DE has acknowledged and knows doc count
+                if total_count is not None:
+                    log(f"DE confirmed receipt: {total_count} docs queued for import")
                     return {
-                        "done": True, 
-                        "success": failure_count == 0,
-                        "successCount": success_count,
-                        "failureCount": failure_count
+                        "accepted": True,
+                        "totalCount": int(total_count),
+                        "done": result.get("done", False)
                     }
                 else:
-                    elapsed = int(time.time() - start_time)
-                    log(f"Processing... ({elapsed}s)")
+                    # Operation exists but no totalCount yet - wait briefly
+                    log(f"Operation exists but no totalCount yet, retry {attempt + 1}/{max_retries}")
+                    time.sleep(5)
             else:
-                log(f"Poll error: {response.status_code}", "WARNING")
+                log(f"Verify error: {response.status_code}", "WARNING")
+                time.sleep(5)
         except Exception as e:
-            log(f"Poll exception: {e}", "WARNING")
-        
-        time.sleep(poll_interval)
+            log(f"Verify exception: {e}", "WARNING")
+            time.sleep(5)
     
-    return {"done": False, "success": False, "error": "Timeout"}
+    return {"accepted": False, "error": "Could not verify operation acceptance"}
 
 
 def check_batch_status(bq_client: bigquery.Client, batch_id: int) -> Dict:
@@ -257,9 +256,9 @@ def main():
     operation_id = None
     
     if batch_status["status"] == "SUBMITTED" and batch_status["operation_id"]:
-        # Resume polling existing operation instead of submitting again
+        # Already submitted - verify it was accepted by DE
         operation_id = batch_status["operation_id"]
-        log(f"Task {TASK_INDEX} resuming poll for existing operation: {operation_id.split('/')[-1]}")
+        log(f"Task {TASK_INDEX} checking existing operation: {operation_id.split('/')[-1]}")
     else:
         # New submission - apply stagger delay
         stagger_delay = TASK_INDEX * 7
@@ -277,21 +276,17 @@ def main():
             sys.exit(1)
         
         operation_id = result["operation_id"]
-        
-        # Record SUBMITTED status with operation_id BEFORE polling
-        # This enables resume-on-retry if polling times out
-        record_batch_status(bq_client, TASK_INDEX, "SUBMITTED", error=operation_id)
-        log(f"Recorded SUBMITTED status with operation_id for resume capability")
     
-    # Poll for completion
-    poll_result = poll_operation(operation_id, access_token)
+    # Fire-and-forget: Verify DE accepted the import, don't wait for completion
+    verify_result = verify_operation_accepted(operation_id, access_token)
     
-    if poll_result.get("success"):
-        record_batch_status(bq_client, TASK_INDEX, "SUCCESS", poll_result.get("successCount", 0))
-        log(f"Task {TASK_INDEX} SUCCESS: {poll_result.get('successCount', 0)} docs imported")
+    if verify_result.get("accepted"):
+        total_count = verify_result.get("totalCount", 0)
+        record_batch_status(bq_client, TASK_INDEX, "SUCCESS", total_count, error=operation_id)
+        log(f"Task {TASK_INDEX} SUCCESS: DE accepted {total_count} docs (operation: {operation_id.split('/')[-1]})")
     else:
-        record_batch_status(bq_client, TASK_INDEX, "FAILED", error=str(poll_result))
-        log(f"Task {TASK_INDEX} FAILED: {poll_result}", "ERROR")
+        record_batch_status(bq_client, TASK_INDEX, "FAILED", error=str(verify_result))
+        log(f"Task {TASK_INDEX} FAILED: {verify_result}", "ERROR")
         sys.exit(1)
 
 

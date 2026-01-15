@@ -38,6 +38,7 @@ PROJECT_ID = "gps-gemini-for-government-1582"
 BUCKET_NAME = "gps-gemini-for-government-1582-pmc-articles"
 DATASET = "pmc_articles"
 BATCH_SIZE = 10000  # Process in batches to manage memory
+DE_URI_LIMIT = 100  # Discovery Engine max URIs per import call
 
 
 def get_bq_client():
